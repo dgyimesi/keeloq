@@ -1,21 +1,20 @@
 # ==============================================================================
-# BFT Mitto 2 Rolling-Code RF Controller (ESP32-C3 SuperMini + CC1101M-LA)
+# BFT Mitto 2 Independent Virtual Remote — Phase 3 (ESP32-C3 + CC1101M-LA)
 # ==============================================================================
 
 substitutions:
-  bft_mfg_key:      "0x4C6D4D7A55644F76ULL"  # 64-bit BFT KeeLoq manufacturer master key
-  bft_serial:       "0x00007e8b"             # 28-bit remote serial (Phase 2: cloned fob; Phase 3: new unique ID)
-  bft_seed:         "0x00007e8b"             # 32-bit Secure Learning seed (matches newer BFT seed == serial convention)
-  bft_init_counter: "65384"                  # Starting 16-bit counter (must be > last counter received by the gate)
+  bft_mfg_key:       "0x4C6D4D7A55644F76ULL"  # 64-bit BFT KeeLoq manufacturer master key
+  bft_serial:        "0x003b9a47"             # Unique 28-bit virtual serial (independent of physical fob)
+  bft_seed:          "0x003b9a47"             # 32-bit Secure Learning seed (seed == serial convention)
+  bft_init_counter3: "1"                      # Fresh starting counter for the new virtual serial
 
 globals:
-  # Renamed to bft_counter_v2 so ESPHome ignores the old 65351 value cached in NVS flash
-  - id: bft_counter_v2
+  # Fresh global ID so NVS flash starts at 1 instead of restoring Phase 2's 65386
+  - id: bft_counter_v3 
     type: uint16_t
-    restore_value: true                       # Persist rolling counter across reboots/power loss
-    initial_value: "${bft_init_counter}"
+    restore_value: true
+    initial_value: "${bft_init_counter3}"
 
-  # Holds the 32-bit encrypted KeeLoq hopping code computed by the C++ lambda
   - id: bft_hop_code
     type: uint32_t
     restore_value: false
@@ -27,7 +26,6 @@ esphome:
   on_boot:
     priority: -100
     then:
-      # Keep CC1101 in IDLE at boot so GDO0 does not contend with GPIO3 output
       - cc1101.set_idle: mycc1101
 
 esp32:
@@ -42,13 +40,13 @@ logger:
 api:
   encryption:
     key: "onElWlsFwWJhNq/81F2yJaDH4KybdCgLvvjSDi/vfC8="
-  reboot_timeout: 0s                          # Prevent resets while testing offline at the gate (revert to 15min in Phase 4)
+  reboot_timeout: 0s                          # Keep 0s while pairing offline at the gate (revert to 15min in Phase 4)
 
 ota:
   - platform: esphome
     password: "38a25bcc05e9e5da60748e5a0c4e4014"
     on_begin:
-      - cc1101.set_idle: mycc1101             # Silence radio before OTA flash
+      - cc1101.set_idle: mycc1101
 
 wifi:
   ssid: !secret wifi_ssid
@@ -58,8 +56,8 @@ wifi:
     gateway: 192.168.77.1
     subnet: 255.255.255.0
   fast_connect: true
-  output_power: 9dB                           # Reduced Wi-Fi TX power avoids 3V3 rail sag on SuperMini boards
-  reboot_timeout: 0s                          # Prevent offline Wi-Fi watchdog reboots at the gate (revert in Phase 4)
+  output_power: 9dB
+  reboot_timeout: 0s                          # Prevent offline Wi-Fi watchdog resets during gate pairing
 
 captive_portal:
 
@@ -67,7 +65,7 @@ web_server:
   port: 80
 
 # ------------------------------------------------------------------------------
-# CC1101M-LA 433.92 MHz Transceiver (Strictly 3.3V powered; 17.3 cm wire on ANT)
+# CC1101M-LA 433.92 MHz Transceiver
 # ------------------------------------------------------------------------------
 spi:
   id: spi_bus
@@ -78,34 +76,11 @@ spi:
 cc1101:
   id: mycc1101
   cs_pin: GPIO7
-  frequency: 433.92MHz                        # Verified center frequency from Phase 1/recalibration captures
+  frequency: 433.9205MHz
   modulation_type: ASK/OOK
-  output_power: 10                            # Maximum +10 dBm PA output
+  output_power: 10
   filter_bandwidth: 325kHz
   symbol_rate: 5000
-
-# ------------------------------------------------------------------------------
-# Phase 1 Sniffer Block (Keep commented during TX; re-enable only to sniff RX)
-# ------------------------------------------------------------------------------
-# remote_receiver:
-#   id: mitto_rx
-#   pin:
-#     number: GPIO3
-#     mode: INPUT_PULLUP
-#   tolerance: 35%
-#   dump:
-#     - raw
-#     - keeloq
-#   on_keeloq:
-#     - then:
-#         - logger.log:
-#             format: "KeeLoq: addr=0x%07lx cmd=0x%x enc=0x%08lx repeat=%u vlow=%u"
-#             args:
-#               - x.address
-#               - x.command
-#               - x.encrypted
-#               - x.repeat
-#               - x.vlow
 
 # ------------------------------------------------------------------------------
 # Synchronous OOK RF Transmitter (Drives CC1101 GDO0 via GPIO3)
@@ -113,39 +88,38 @@ cc1101:
 remote_transmitter:
   id: my_tx
   pin: GPIO3
-  carrier_duty_percent: 100%                  # Direct baseband OOK data to CC1101 GDO0 (no 38 kHz IR subcarrier)
-  non_blocking: false                         # Block until full burst finishes so CC1101 stays in TX mode
-  eot_level: false                            # Leave GDO0 LOW after burst ends
+  carrier_duty_percent: 100%
+  non_blocking: false
+  eot_level: false
   on_transmit:
     then:
-      - output.turn_on: status_led            # Visual TX indicator when out of Wi-Fi range
-      - cc1101.begin_tx: mycc1101             # Key CC1101 PA into transmit mode
+      - cc1101.begin_tx: mycc1101
   on_complete:
     then:
-      - cc1101.set_idle: mycc1101             # Return CC1101 to idle
-      - output.turn_off: status_led
+      - cc1101.set_idle: mycc1101
 
 output:
   - platform: gpio
     id: status_led
     pin:
       number: GPIO8
-      inverted: true                          # ESP32-C3 SuperMini onboard blue LED (active-LOW)
+      inverted: true                          # SuperMini onboard blue LED (active-LOW)
 
 # ------------------------------------------------------------------------------
-# KeeLoq Secure Learning Key Derivation & 528-Round Encryption Script
+# KeeLoq Normal TX (0x4) and Pairing Seed TX (0x0F) Scripts
 # ------------------------------------------------------------------------------
 script:
   - id: send_bft_button
-    mode: single                              # Ignore overlapping triggers while a ~2.3s burst is running
+    mode: single
     parameters:
-      btn_code: uint8_t                       # 4-bit button mask (0x4 verified on physical Mitto 2)
+      btn_code: uint8_t
     then:
+      - output.turn_on: status_led
       - lambda: |-
           const uint64_t mfg_key = ${bft_mfg_key};
-          const uint32_t serial  = ${bft_serial}UL & 0x0FFFFFFFUL;  // 28-bit serial
-          const uint32_t seed    = ${bft_seed}UL;                   // 32-bit pairing seed
-          const uint32_t disc    = serial & 0x03FFUL;               // 10-bit discriminator (verified 0x28B)
+          const uint32_t serial  = ${bft_serial}UL & 0x0FFFFFFFUL;
+          const uint32_t seed    = ${bft_seed}UL;
+          const uint32_t disc    = serial & 0x03FFUL;
 
           auto bit = [](uint64_t x, int n) -> uint32_t { return (x >> n) & 1U; };
           auto g5  = [&](uint32_t x, int a, int b, int c, int d, int e) -> uint32_t {
@@ -153,7 +127,6 @@ script:
                  | (bit(x, d) << 3) | (bit(x, e) << 4);
           };
 
-          // Standard Microchip KeeLoq 528-round block cipher (NLF = 0x3A5C742E)
           auto keeloq_encrypt = [&](uint32_t x, uint64_t key) -> uint32_t {
             for (int r = 0; r < 528; r++) {
               uint32_t nlf = (0x3A5C742EUL >> g5(x, 1, 9, 20, 26, 31)) & 1U;
@@ -172,17 +145,14 @@ script:
             return x;
           };
 
-          // Derive unique 64-bit device key from serial, seed, and BFT manufacturer key
           uint32_t key_high   = keeloq_decrypt(serial, mfg_key);
           uint32_t key_low    = keeloq_decrypt(seed, mfg_key);
           uint64_t device_key = ((uint64_t)key_high << 32) | key_low;
 
-          // Read, increment, and immediately flush counter to NVS flash
-          uint16_t cnt = id(bft_counter_v2);
-          id(bft_counter_v2) = cnt + 1;
+          uint16_t cnt = id(bft_counter_v3);
+          id(bft_counter_v3) = cnt + 1;
           global_preferences->sync();
 
-          // Pack 32-bit plaintext: [4-bit btn][2 zero bits][10-bit disc][16-bit counter]
           uint32_t plain = ((uint32_t)(btn_code & 0x0F) << 28)
                          | (disc << 16)
                          | cnt;
@@ -190,8 +160,6 @@ script:
           id(bft_hop_code) = keeloq_encrypt(plain, device_key);
           ESP_LOGI("bft", "TX serial=0x%07lx btn=0x%x cnt=%u hop=0x%08lx",
                    (unsigned long)serial, btn_code, cnt, (unsigned long)id(bft_hop_code));
-
-      # Transmit 66-bit HCS301 frame 22 times (~2.3s total burst)
       - remote_transmitter.transmit_keeloq:
           transmitter_id: my_tx
           address: ${bft_serial}
@@ -200,6 +168,25 @@ script:
           repeat:
             times: 22
             wait_time: 16ms
+      - output.turn_off: status_led
+
+  - id: send_bft_seed
+    mode: single
+    then:
+      - output.turn_on: status_led
+      - lambda: |-
+          ESP_LOGI("bft", "TX PAIR SEED serial=0x%07lx cmd=0xf seed=0x%08lx",
+                   (unsigned long)(${bft_serial}UL & 0x0FFFFFFFUL),
+                   (unsigned long)(${bft_seed}UL));
+      - remote_transmitter.transmit_keeloq:
+          transmitter_id: my_tx
+          address: ${bft_serial}
+          command: 0x0F
+          code: ${bft_seed}
+          repeat:
+            times: 30
+            wait_time: 16ms
+      - output.turn_off: status_led
 
 # ------------------------------------------------------------------------------
 # Legacy Optocoupler Switches (Kept for backward compatibility)
@@ -208,7 +195,7 @@ switch:
   - platform: gpio
     name: "Trigger Main Gate"
     id: button_trigger_main_gate
-    pin: GPIO0                                # Legacy optocoupler left button
+    pin: GPIO0
     restore_mode: ALWAYS_OFF
     on_turn_on:
       - delay: 2500ms
@@ -217,22 +204,29 @@ switch:
   - platform: gpio
     name: "Trigger Garage Door"
     id: button_trigger_garage_door
-    pin: GPIO1                                # Legacy optocoupler right button
+    pin: GPIO1
     restore_mode: ALWAYS_OFF
     on_turn_on:
       - delay: 2500ms
       - switch.turn_off: button_trigger_garage_door
 
 # ------------------------------------------------------------------------------
-# Home Assistant Button Entities
+# Home Assistant Buttons
 # ------------------------------------------------------------------------------
 button:
   - platform: template
-    name: "BFT Phase 2 Test (0x4)"
+    name: "BFT Open Gate (0x4)"
+    icon: "mdi:gate"
     on_press:
       - script.execute:
           id: send_bft_button
           btn_code: 0x4
+
+  - platform: template
+    name: "BFT Pair Seed (0x0F)"
+    icon: "mdi:key-plus"
+    on_press:
+      - script.execute: send_bft_seed
 
   - platform: template
     name: "Main Gate"
@@ -245,13 +239,13 @@ button:
       - switch.turn_on: button_trigger_garage_door
 
 # ------------------------------------------------------------------------------
-# Physical Inputs (Reed Sensor + Breadboard / Onboard BOOT Trigger Button)
+# Physical Inputs (Reed Sensor + Dual-Action GPIO9 / BOOT Button)
 # ------------------------------------------------------------------------------
 binary_sensor:
   - platform: gpio
     id: garage_door_sensor
     pin:
-      number: GPIO10                          # Magnetic reed switch on garage door
+      number: GPIO10
       mode: INPUT_PULLUP
       inverted: false
     name: "Garage Door"
@@ -263,19 +257,26 @@ binary_sensor:
     id: rf_gate_button
     name: "Physical RF Gate Button"
     pin:
-      number: GPIO9                           # Active-LOW tactile button (also SuperMini onboard BOOT button)
+      number: GPIO9
       mode: INPUT_PULLUP
       inverted: true
     filters:
-      - delayed_on_off: 50ms                  # Debounce prevents accidental double counter increments
-    on_press:
-      - script.execute:
-          id: send_bft_button
-          btn_code: 0x4
+      - delayed_on_off: 50ms
+    on_multi_click:
+      # Long press (hold 1.5s until blue LED turns on) -> Transmit 0x0F Pairing Seed
+      - timing:
+          - ON for at least 1.5s
+        then:
+          - script.execute: send_bft_seed
+      # Short tap (< 1.0s) -> Transmit normal 0x4 Gate rolling code
+      - timing:
+          - ON for at most 1.0s
+          - OFF for at least 0.05s
+        then:
+          - script.execute:
+              id: send_bft_button
+              btn_code: 0x4
 
-# ------------------------------------------------------------------------------
-# Home Assistant Cover & Diagnostics
-# ------------------------------------------------------------------------------
 cover:
   - platform: template
     name: "Garage Door"
