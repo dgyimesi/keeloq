@@ -1,21 +1,39 @@
 # ==============================================================================
-# BFT Mitto 2 Independent Virtual Remote — Phase 3 (ESP32-C3 + CC1101M-LA)
+# BFT Mitto 2 & HCS101 Dual RF Controller (ESP32-C3 SuperMini + CC1101M-LA)
 # ==============================================================================
 
 substitutions:
+  # Main Gate (BFT Mitto 2 KeeLoq — paired as independent virtual remote)
   bft_mfg_key:       "0x4C6D4D7A55644F76ULL"  # 64-bit BFT KeeLoq manufacturer master key
-  bft_serial:        "0x003b9a47"             # Unique 28-bit virtual serial (independent of physical fob)
-  bft_seed:          "0x003b9a47"             # 32-bit Secure Learning seed (seed == serial convention)
-  bft_init_counter3: "1"                      # Fresh starting counter for the new virtual serial
+  bft_serial:        "0x003b9a47"             # Paired 28-bit virtual serial
+  bft_seed:          "0x003b9a47"             # 32-bit Secure Learning seed (seed == serial)
+  bft_init_counter3: "1"                      # Fallback only if NVS flash is ever erased
+
+  # Garage Door (Microchip HCS101 plaintext rolling counter)
+  garage_serial:       "0x057bacf1"           # Cloned 28-bit HCS101 serial
+  garage_cmd:          "0x02"                 # Cloned button code
+  garage_fixed_low:    "0x2000"               # Constant lower 16-bit HCS101 word
+  garage_init_counter: "6094"                 # 0x17CE (next count after captured 0x17CD / 6093)
 
 globals:
-  # Fresh global ID so NVS flash starts at 1 instead of restoring Phase 2's 65386
-  - id: bft_counter_v3 
+  # DO NOT RENAME: Live 16-bit rolling counter synced with the main gate receiver
+  - id: bft_counter_v3
     type: uint16_t
     restore_value: true
     initial_value: "${bft_init_counter3}"
 
+  # Live 16-bit plaintext counter for the HCS101 garage opener
+  - id: garage_counter_v1
+    type: uint16_t
+    restore_value: true
+    initial_value: "${garage_init_counter}"
+
   - id: bft_hop_code
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+
+  - id: garage_hop_code
     type: uint32_t
     restore_value: false
     initial_value: '0'
@@ -35,12 +53,12 @@ esp32:
     type: esp-idf
 
 logger:
-  level: DEBUG
+  level: INFO                                 # Keeps [I][bft] & [I][garage] TX logs without debug spam
 
 api:
   encryption:
     key: "onElWlsFwWJhNq/81F2yJaDH4KybdCgLvvjSDi/vfC8="
-  reboot_timeout: 0s                          # Keep 0s while pairing offline at the gate (revert to 15min in Phase 4)
+  reboot_timeout: 0s                          # Allow offline power-bank trips without watchdog resets
 
 ota:
   - platform: esphome
@@ -56,8 +74,8 @@ wifi:
     gateway: 192.168.77.1
     subnet: 255.255.255.0
   fast_connect: true
-  output_power: 9dB
-  reboot_timeout: 0s                          # Prevent offline Wi-Fi watchdog resets during gate pairing
+  output_power: 9dB                           # Prevents 3.3V rail droop during simultaneous Wi-Fi + RF TX
+  reboot_timeout: 0s                          # Allow offline power-bank trips without watchdog resets
 
 captive_portal:
 
@@ -83,13 +101,13 @@ cc1101:
   symbol_rate: 5000
 
 # ------------------------------------------------------------------------------
-# Synchronous OOK RF Transmitter (Drives CC1101 GDO0 via GPIO3)
+# Synchronous OOK RF Transmitter & Status LED
 # ------------------------------------------------------------------------------
 remote_transmitter:
   id: my_tx
   pin: GPIO3
   carrier_duty_percent: 100%
-  non_blocking: false
+  non_blocking: false                         # Synchronous TX ensures CC1101 stays keyed for full burst
   eot_level: false
   on_transmit:
     then:
@@ -106,7 +124,7 @@ output:
       inverted: true                          # SuperMini onboard blue LED (active-LOW)
 
 # ------------------------------------------------------------------------------
-# KeeLoq Normal TX (0x4) and Pairing Seed TX (0x0F) Scripts
+# RF Transmit Scripts (BFT KeeLoq Main Gate + HCS101 Garage Door)
 # ------------------------------------------------------------------------------
 script:
   - id: send_bft_button
@@ -188,34 +206,36 @@ script:
             wait_time: 16ms
       - output.turn_off: status_led
 
-# ------------------------------------------------------------------------------
-# Legacy Optocoupler Switches (Kept for backward compatibility)
-# ------------------------------------------------------------------------------
-switch:
-  - platform: gpio
-    name: "Trigger Main Gate"
-    id: button_trigger_main_gate
-    pin: GPIO0
-    restore_mode: ALWAYS_OFF
-    on_turn_on:
-      - delay: 2500ms
-      - switch.turn_off: button_trigger_main_gate
+  - id: send_garage_hcs101
+    mode: single
+    then:
+      - output.turn_on: status_led
+      - lambda: |-
+          uint16_t cnt = id(garage_counter_v1);
+          id(garage_counter_v1) = cnt + 1;
+          global_preferences->sync();
 
-  - platform: gpio
-    name: "Trigger Garage Door"
-    id: button_trigger_garage_door
-    pin: GPIO1
-    restore_mode: ALWAYS_OFF
-    on_turn_on:
-      - delay: 2500ms
-      - switch.turn_off: button_trigger_garage_door
+          id(garage_hop_code) = ((uint32_t)cnt << 16) | (${garage_fixed_low}UL & 0xFFFFUL);
+          ESP_LOGI("garage", "TX HCS101 serial=0x%07lx cmd=0x%x cnt=%u (0x%04x) word=0x%08lx",
+                   (unsigned long)(${garage_serial}UL & 0x0FFFFFFFUL),
+                   (unsigned int)${garage_cmd}, cnt, cnt,
+                   (unsigned long)id(garage_hop_code));
+      - remote_transmitter.transmit_keeloq:
+          transmitter_id: my_tx
+          address: ${garage_serial}
+          command: ${garage_cmd}
+          code: !lambda 'return id(garage_hop_code);'
+          repeat:
+            times: 15
+            wait_time: 16ms
+      - output.turn_off: status_led
 
 # ------------------------------------------------------------------------------
-# Home Assistant Buttons
+# Home Assistant Entities
 # ------------------------------------------------------------------------------
 button:
   - platform: template
-    name: "BFT Open Gate (0x4)"
+    name: "BFT Open Gate"
     icon: "mdi:gate"
     on_press:
       - script.execute:
@@ -223,39 +243,38 @@ button:
           btn_code: 0x4
 
   - platform: template
+    name: "Garage Door Trigger"
+    icon: "mdi:garage"
+    on_press:
+      - script.execute: send_garage_hcs101
+
+  - platform: template
     name: "BFT Pair Seed (0x0F)"
     icon: "mdi:key-plus"
+    entity_category: config
+    disabled_by_default: true                 # Hidden in HA UI to prevent accidental pairing broadcasts
     on_press:
       - script.execute: send_bft_seed
 
-  - platform: template
-    name: "Main Gate"
-    on_press:
-      - switch.turn_on: button_trigger_main_gate
-
-  - platform: template
-    name: "Garage Door"
-    on_press:
-      - switch.turn_on: button_trigger_garage_door
-
-# ------------------------------------------------------------------------------
-# Physical Inputs (Reed Sensor + Dual-Action GPIO9 / BOOT Button)
-# ------------------------------------------------------------------------------
 binary_sensor:
   - platform: gpio
     id: garage_door_sensor
+    name: "Garage Door"
+    device_class: garage_door
     pin:
       number: GPIO10
       mode: INPUT_PULLUP
       inverted: false
-    name: "Garage Door"
-    device_class: garage_door
     filters:
       - delayed_on_off: 50ms
 
+  # Offline power-bank trigger (Dupont jumper or onboard BOOT button to GND):
+  # - Short tap (< 1.0s): Normal main gate trigger (0x4)
+  # - Hold 1.5s until blue LED turns on: Main gate pairing seed burst (0x0F)
   - platform: gpio
     id: rf_gate_button
     name: "Physical RF Gate Button"
+    internal: true
     pin:
       number: GPIO9
       mode: INPUT_PULLUP
@@ -263,12 +282,10 @@ binary_sensor:
     filters:
       - delayed_on_off: 50ms
     on_multi_click:
-      # Long press (hold 1.5s until blue LED turns on) -> Transmit 0x0F Pairing Seed
       - timing:
           - ON for at least 1.5s
         then:
           - script.execute: send_bft_seed
-      # Short tap (< 1.0s) -> Transmit normal 0x4 Gate rolling code
       - timing:
           - ON for at most 1.0s
           - OFF for at least 0.05s
@@ -282,17 +299,13 @@ cover:
     name: "Garage Door"
     device_class: garage
     lambda: |-
-      if (id(garage_door_sensor).state) {
-        return COVER_OPEN;
-      } else {
-        return COVER_CLOSED;
-      }
+      return id(garage_door_sensor).state ? COVER_OPEN : COVER_CLOSED;
     open_action:
-      - switch.turn_on: button_trigger_garage_door
+      - script.execute: send_garage_hcs101
     close_action:
-      - switch.turn_on: button_trigger_garage_door
+      - script.execute: send_garage_hcs101
     stop_action:
-      - switch.turn_on: button_trigger_garage_door
+      - script.execute: send_garage_hcs101
 
 sensor:
   - platform: wifi_signal
