@@ -3,17 +3,49 @@
 # ==============================================================================
 
 substitutions:
-  # Main Gate (BFT Mitto 2 KeeLoq — paired as independent virtual remote)
-  bft_mfg_key:       "0x4C6D4D7A55644F76ULL"  # 64-bit BFT KeeLoq manufacturer master key
-  bft_serial:        "0x003b9a47"             # Paired 28-bit virtual serial
-  bft_seed:          "0x003b9a47"             # 32-bit Secure Learning seed (seed == serial)
-  bft_init_counter3: "1"                      # Fallback only if NVS flash is ever erased
+  # --- Press Duration Tuning (~109 ms per repeat with 16 ms gap) --------------
+  # Formula: duration_ms ≈ (repeats * 109) - 16
+  # Add ~500 ms buffer in Home Assistant scripts between sequential RF triggers.
 
-  # Garage Door (Microchip HCS101 plaintext rolling counter)
-  garage_serial:       "0x057bacf1"           # Cloned 28-bit HCS101 serial
-  garage_cmd:          "0x02"                 # Cloned button code
-  garage_fixed_low:    "0x2000"               # Constant lower 16-bit HCS101 word
-  garage_init_counter: "6094"                 # 0x17CE (next count after captured 0x17CD / 6093)
+  # Pause between repeated RF frames
+  rf_frame_gap: "16ms"
+
+  # Main gate press: 30 repeats ≈ 3.25 s (use ~3.8 s delay in HA scripts)
+  bft_tx_repeats: "30"
+
+  # Pairing seed burst: 30 repeats ≈ 3.25 s
+  bft_seed_repeats: "30"
+
+  # Garage door press: 10 repeats ≈ 1.07 s (use ~1.6 s delay in HA scripts)
+  garage_tx_repeats: "10"
+
+  # --- Main Gate (BFT Mitto 2 KeeLoq — paired as independent virtual remote) --
+
+  # 64-bit BFT KeeLoq manufacturer master key
+  bft_mfg_key: "0x4C6D4D7A55644F76ULL"
+
+  # Paired 28-bit virtual serial
+  bft_serial: "0x003b9a47"
+
+  # 32-bit Secure Learning seed (seed == serial)
+  bft_seed: "0x003b9a47"
+
+  # Fallback only if NVS flash is ever erased
+  bft_init_counter3: "1"
+
+  # --- Garage Door (Microchip HCS101 plaintext rolling counter) ---------------
+
+  # Cloned 28-bit HCS101 serial
+  garage_serial: "0x057bacf1"
+
+  # Cloned button code
+  garage_cmd: "0x02"
+
+  # Constant lower 16-bit HCS101 word
+  garage_fixed_low: "0x2000"
+
+  # 0x17CE (fallback only if NVS flash is ever erased)
+  garage_init_counter: "6094"
 
 globals:
   # DO NOT RENAME: Live 16-bit rolling counter synced with the main gate receiver
@@ -22,18 +54,25 @@ globals:
     restore_value: true
     initial_value: "${bft_init_counter3}"
 
-  # Live 16-bit plaintext counter for the HCS101 garage opener
+  # DO NOT RENAME: Live 16-bit plaintext counter for the HCS101 garage opener
   - id: garage_counter_v1
     type: uint16_t
     restore_value: true
     initial_value: "${garage_init_counter}"
 
+  # Scratch buffers passed from C++ lambdas into remote_transmitter.transmit_keeloq
   - id: bft_hop_code
     type: uint32_t
     restore_value: false
     initial_value: '0'
 
   - id: garage_hop_code
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+
+  # Timestamp (ms) used to measure and log exact RF burst duration
+  - id: tx_start_ms
     type: uint32_t
     restore_value: false
     initial_value: '0'
@@ -53,12 +92,14 @@ esp32:
     type: esp-idf
 
 logger:
-  level: INFO                                 # Keeps [I][bft] & [I][garage] TX logs without debug spam
+  # Keeps [I][bft] & [I][garage] TX logs without debug spam
+  level: INFO
 
 api:
   encryption:
     key: "onElWlsFwWJhNq/81F2yJaDH4KybdCgLvvjSDi/vfC8="
-  reboot_timeout: 0s                          # Allow offline power-bank trips without watchdog resets
+  # Allow offline power-bank trips without watchdog resets
+  reboot_timeout: 0s
 
 ota:
   - platform: esphome
@@ -74,8 +115,10 @@ wifi:
     gateway: 192.168.77.1
     subnet: 255.255.255.0
   fast_connect: true
-  output_power: 9dB                           # Prevents 3.3V rail droop during simultaneous Wi-Fi + RF TX
-  reboot_timeout: 0s                          # Allow offline power-bank trips without watchdog resets
+  # Prevents 3.3V rail droop during simultaneous Wi-Fi + RF TX
+  output_power: 9dB
+  # Allow offline power-bank trips without watchdog resets
+  reboot_timeout: 0s
 
 captive_portal:
 
@@ -107,7 +150,8 @@ remote_transmitter:
   id: my_tx
   pin: GPIO3
   carrier_duty_percent: 100%
-  non_blocking: false                         # Synchronous TX ensures CC1101 stays keyed for full burst
+  # Synchronous TX ensures CC1101 stays keyed for full burst
+  non_blocking: false
   eot_level: false
   on_transmit:
     then:
@@ -121,7 +165,8 @@ output:
     id: status_led
     pin:
       number: GPIO8
-      inverted: true                          # SuperMini onboard blue LED (active-LOW)
+      # SuperMini onboard blue LED (active-LOW)
+      inverted: true
 
 # ------------------------------------------------------------------------------
 # RF Transmit Scripts (BFT KeeLoq Main Gate + HCS101 Garage Door)
@@ -134,17 +179,32 @@ script:
     then:
       - output.turn_on: status_led
       - lambda: |-
+          // Record start time so we can log the exact measured TX duration afterwards
+          id(tx_start_ms) = millis();
+
+          // 1. Load static BFT KeeLoq credentials from YAML substitutions
           const uint64_t mfg_key = ${bft_mfg_key};
+
+          // KeeLoq serials are 28 bits wide
           const uint32_t serial  = ${bft_serial}UL & 0x0FFFFFFFUL;
           const uint32_t seed    = ${bft_seed}UL;
+
+          // 10-bit discriminator (low 10 bits of serial)
           const uint32_t disc    = serial & 0x03FFUL;
 
+          // Helper: return bit 'n' (0 or 1) from a 64-bit integer
           auto bit = [](uint64_t x, int n) -> uint32_t { return (x >> n) & 1U; };
+
+          // Helper: gather 5 tap bits from the 32-bit state into a 5-bit lookup index (0..31)
           auto g5  = [&](uint32_t x, int a, int b, int c, int d, int e) -> uint32_t {
             return bit(x, a) | (bit(x, b) << 1) | (bit(x, c) << 2)
                  | (bit(x, d) << 3) | (bit(x, e) << 4);
           };
 
+          // Standard 528-round KeeLoq encryption (Non-Linear Feedback Shift Register).
+          // Each round looks up 1 bit from the KeeLoq NLF constant (0x3A5C742E),
+          // XORs it with register bits 0 & 16 and the rotating 64-bit key bit,
+          // then shifts right and inserts the new feedback bit at the MSB (bit 31).
           auto keeloq_encrypt = [&](uint32_t x, uint64_t key) -> uint32_t {
             for (int r = 0; r < 528; r++) {
               uint32_t nlf = (0x3A5C742EUL >> g5(x, 1, 9, 20, 26, 31)) & 1U;
@@ -154,6 +214,8 @@ script:
             return x;
           };
 
+          // Inverse 528-round KeeLoq decryption — used here for BFT Secure Learning
+          // key derivation (running the cipher backwards with the manufacturer key).
           auto keeloq_decrypt = [&](uint32_t x, uint64_t key) -> uint32_t {
             for (int r = 0; r < 528; r++) {
               uint32_t nlf = (0x3A5C742EUL >> g5(x, 0, 8, 19, 25, 30)) & 1U;
@@ -163,29 +225,38 @@ script:
             return x;
           };
 
+          // 2. Derive this virtual remote's unique 64-bit device key (BFT Secure Learning):
+          //    Upper 32 bits = decrypt(serial, mfg_key), Lower 32 bits = decrypt(seed, mfg_key)
           uint32_t key_high   = keeloq_decrypt(serial, mfg_key);
           uint32_t key_low    = keeloq_decrypt(seed, mfg_key);
           uint64_t device_key = ((uint64_t)key_high << 32) | key_low;
 
+          // 3. Read current 16-bit rolling counter, increment, and flush to NVS flash immediately
+          //    so a sudden power loss can never cause the same counter value to be reused.
           uint16_t cnt = id(bft_counter_v3);
           id(bft_counter_v3) = cnt + 1;
           global_preferences->sync();
 
+          // 4. Assemble the 32-bit plaintext hopping block:
+          //    [31:28] 4-bit button code | [27:26] 00 | [25:16] 10-bit discriminator | [15:0] 16-bit counter
           uint32_t plain = ((uint32_t)(btn_code & 0x0F) << 28)
                          | (disc << 16)
                          | cnt;
 
+          // 5. Encrypt the plaintext with the derived device key to get the 32-bit hopping code
           id(bft_hop_code) = keeloq_encrypt(plain, device_key);
-          ESP_LOGI("bft", "TX serial=0x%07lx btn=0x%x cnt=%u hop=0x%08lx",
-                   (unsigned long)serial, btn_code, cnt, (unsigned long)id(bft_hop_code));
+          ESP_LOGI("bft", "TX start serial=0x%07lx btn=0x%x cnt=%u hop=0x%08lx repeats=%d",
+                   (unsigned long)serial, btn_code, cnt, (unsigned long)id(bft_hop_code), ${bft_tx_repeats});
       - remote_transmitter.transmit_keeloq:
           transmitter_id: my_tx
           address: ${bft_serial}
           command: !lambda 'return btn_code;'
           code: !lambda 'return id(bft_hop_code);'
           repeat:
-            times: 22
-            wait_time: 16ms
+            times: ${bft_tx_repeats}
+            wait_time: ${rf_frame_gap}
+      - lambda: |-
+          ESP_LOGI("bft", "TX done in %lu ms", (unsigned long)(millis() - id(tx_start_ms)));
       - output.turn_off: status_led
 
   - id: send_bft_seed
@@ -193,17 +264,21 @@ script:
     then:
       - output.turn_on: status_led
       - lambda: |-
-          ESP_LOGI("bft", "TX PAIR SEED serial=0x%07lx cmd=0xf seed=0x%08lx",
+          // Pairing broadcast sends the plaintext 32-bit seed with command 0x0F (no encryption/counter)
+          id(tx_start_ms) = millis();
+          ESP_LOGI("bft", "TX PAIR SEED serial=0x%07lx cmd=0xf seed=0x%08lx repeats=%d",
                    (unsigned long)(${bft_serial}UL & 0x0FFFFFFFUL),
-                   (unsigned long)(${bft_seed}UL));
+                   (unsigned long)(${bft_seed}UL), ${bft_seed_repeats});
       - remote_transmitter.transmit_keeloq:
           transmitter_id: my_tx
           address: ${bft_serial}
           command: 0x0F
           code: ${bft_seed}
           repeat:
-            times: 30
-            wait_time: 16ms
+            times: ${bft_seed_repeats}
+            wait_time: ${rf_frame_gap}
+      - lambda: |-
+          ESP_LOGI("bft", "TX PAIR SEED done in %lu ms", (unsigned long)(millis() - id(tx_start_ms)));
       - output.turn_off: status_led
 
   - id: send_garage_hcs101
@@ -211,23 +286,30 @@ script:
     then:
       - output.turn_on: status_led
       - lambda: |-
+          id(tx_start_ms) = millis();
+
+          // 1. Read and advance the 16-bit plaintext counter, persisting it to NVS flash
           uint16_t cnt = id(garage_counter_v1);
           id(garage_counter_v1) = cnt + 1;
           global_preferences->sync();
 
+          // 2. Pack the 32-bit HCS101 payload (no encryption — same 66-bit PWM frame as KeeLoq):
+          //    [31:16] 16-bit plaintext counter | [15:0] fixed lower config/ID word (0x2000)
           id(garage_hop_code) = ((uint32_t)cnt << 16) | (${garage_fixed_low}UL & 0xFFFFUL);
-          ESP_LOGI("garage", "TX HCS101 serial=0x%07lx cmd=0x%x cnt=%u (0x%04x) word=0x%08lx",
+          ESP_LOGI("garage", "TX HCS101 serial=0x%07lx cmd=0x%x cnt=%u (0x%04x) word=0x%08lx repeats=%d",
                    (unsigned long)(${garage_serial}UL & 0x0FFFFFFFUL),
                    (unsigned int)${garage_cmd}, cnt, cnt,
-                   (unsigned long)id(garage_hop_code));
+                   (unsigned long)id(garage_hop_code), ${garage_tx_repeats});
       - remote_transmitter.transmit_keeloq:
           transmitter_id: my_tx
           address: ${garage_serial}
           command: ${garage_cmd}
           code: !lambda 'return id(garage_hop_code);'
           repeat:
-            times: 15
-            wait_time: 16ms
+            times: ${garage_tx_repeats}
+            wait_time: ${rf_frame_gap}
+      - lambda: |-
+          ESP_LOGI("garage", "TX HCS101 done in %lu ms", (unsigned long)(millis() - id(tx_start_ms)));
       - output.turn_off: status_led
 
 # ------------------------------------------------------------------------------
@@ -235,7 +317,7 @@ script:
 # ------------------------------------------------------------------------------
 button:
   - platform: template
-    name: "BFT Open Gate"
+    name: "Main Gate Trigger"
     icon: "mdi:gate"
     on_press:
       - script.execute:
@@ -249,10 +331,11 @@ button:
       - script.execute: send_garage_hcs101
 
   - platform: template
-    name: "BFT Pair Seed (0x0F)"
+    name: "BFT Pair Trigger"
     icon: "mdi:key-plus"
     entity_category: config
-    disabled_by_default: true                 # Hidden in HA UI to prevent accidental pairing broadcasts
+    # Hidden in HA UI to prevent accidental pairing broadcasts
+    disabled_by_default: true
     on_press:
       - script.execute: send_bft_seed
 
