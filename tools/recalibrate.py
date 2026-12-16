@@ -1,5 +1,9 @@
-DEVICE_KEY = 0xE5715693E5715693
-ENC = 0xD700CA0C
+from secrets_loader import load_secrets, get_int
+
+_secrets = load_secrets()
+
+DEVICE_KEY = get_int(_secrets, "recal_device_key")
+ENC = get_int(_secrets, "recal_capture")
 
 NLF = 0x3A5C742E
 x = ENC

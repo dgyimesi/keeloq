@@ -1,9 +1,13 @@
-MFG_KEY = 0x4C6D4D7A55644F76
+from secrets_loader import load_secrets, get_int, get_int_list
 
-SERIAL   = 0x00007E8B
-SEED     = 0x00007E8B
+_secrets = load_secrets()
+
+MFG_KEY = get_int(_secrets, "bft_mfg_key")
+
+SERIAL   = get_int(_secrets, "orig_remote_serial")
+SEED     = get_int(_secrets, "orig_remote_seed")
 EXPECTED_BTN = 0x4
-CAPTURES = [0x38BBA70D, 0x82A12C32, 0x8AECE340, 0xF3046EA3]
+CAPTURES = get_int_list(_secrets, "orig_remote_captures")
 
 NLF = 0x3A5C742E
 
